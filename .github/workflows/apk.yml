@@ -1,0 +1,351 @@
+name: apk
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generer le projet
+        run: |
+          cat > settings.gradle <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'Fusion'
+          include ':app'
+          EOF_FILE
+          cat > build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'nc.fusion'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'nc.fusion'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Fusion 60s"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/nc/fusion
+          cat > app/src/main/java/nc/fusion/MainActivity.java <<'EOF_FILE'
+          package nc.fusion;
+
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.media.MediaCodec;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import android.media.MediaMuxer;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.MediaStore;
+          import android.provider.OpenableColumns;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import java.nio.ByteBuffer;
+          import java.text.SimpleDateFormat;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Comparator;
+          import java.util.Date;
+          import java.util.List;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+
+              static final long CHUNK_US = 60_000_000L;
+              static final int REQ = 1;
+
+              Button btn;
+              TextView status;
+              volatile boolean busy = false;
+
+              // état du segment courant
+              MediaMuxer mux;
+              ParcelFileDescriptor pfd;
+              Uri outUri;
+              int outV = -1, outA = -1;
+              int part = 0;
+              String stamp;
+              MediaFormat vFmt0, aFmt0;
+              int rot0 = 0;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(40, 80, 40, 40);
+
+                  btn = new Button(this);
+                  btn.setText("TAP");
+                  btn.setTextSize(28);
+                  btn.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) { pick(); }
+                  });
+                  root.addView(btn, new LinearLayout.LayoutParams(-1, 300));
+
+                  status = new TextView(this);
+                  status.setTextSize(16);
+                  status.setGravity(Gravity.START);
+                  status.setPadding(0, 40, 0, 0);
+                  ScrollView sv = new ScrollView(this);
+                  sv.addView(status);
+                  root.addView(sv, new LinearLayout.LayoutParams(-1, -1));
+                  setContentView(root);
+                  say("Choisir des vidéos → fusion → segments de 60 s\nSortie : Movies/Fusion");
+              }
+
+              void pick() {
+                  if (busy) return;
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.setType("video/*");
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                  startActivityForResult(i, REQ);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req != REQ || res != RESULT_OK || data == null) return;
+                  final List<Uri> uris = new ArrayList<Uri>();
+                  ClipData cd = data.getClipData();
+                  if (cd != null) {
+                      for (int i = 0; i < cd.getItemCount(); i++) uris.add(cd.getItemAt(i).getUri());
+                  } else if (data.getData() != null) {
+                      uris.add(data.getData());
+                  }
+                  if (uris.isEmpty()) return;
+                  final String[] names = new String[uris.size()];
+                  // tri par nom
+                  final List<Uri> sorted = new ArrayList<Uri>(uris);
+                  Collections.sort(sorted, new Comparator<Uri>() {
+                      public int compare(Uri a, Uri c) { return nameOf(a).compareToIgnoreCase(nameOf(c)); }
+                  });
+                  busy = true;
+                  btn.setEnabled(false);
+                  new Thread(new Runnable() {
+                      public void run() {
+                          try {
+                              process(sorted);
+                          } catch (Throwable t) {
+                              closeChunk();
+                              say("ERREUR : " + t);
+                          }
+                          busy = false;
+                          runOnUiThread(new Runnable() { public void run() { btn.setEnabled(true); } });
+                      }
+                  }).start();
+              }
+
+              String nameOf(Uri u) {
+                  try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                      if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
+                  } catch (Exception e) { }
+                  return u.toString();
+              }
+
+              void say(final String s) {
+                  runOnUiThread(new Runnable() { public void run() { status.setText(s); } });
+              }
+
+              void process(List<Uri> uris) throws Exception {
+                  stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                  mux = null; part = 0; vFmt0 = null; aFmt0 = null; rot0 = 0;
+                  long timeOffset = 0, chunkStart = 0;
+                  StringBuilder skipped = new StringBuilder();
+                  ByteBuffer buf = ByteBuffer.allocate(8 * 1024 * 1024);
+                  MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                  boolean first = true;
+
+                  for (int n = 0; n < uris.size(); n++) {
+                      Uri u = uris.get(n);
+                      String nm = nameOf(u);
+                      say("Fichier " + (n + 1) + "/" + uris.size() + "\n" + nm + "\nSegments écrits : " + part);
+
+                      MediaExtractor ex = new MediaExtractor();
+                      try {
+                          ex.setDataSource(this, u, null);
+                          int vi = -1, ai = -1;
+                          for (int t = 0; t < ex.getTrackCount(); t++) {
+                              String mime = ex.getTrackFormat(t).getString(MediaFormat.KEY_MIME);
+                              if (mime == null) continue;
+                              if (vi < 0 && mime.startsWith("video/")) vi = t;
+                              else if (ai < 0 && mime.startsWith("audio/")) ai = t;
+                          }
+                          if (vi < 0) { skipped.append("\n- ").append(nm).append(" (pas de vidéo)"); continue; }
+                          MediaFormat vf = ex.getTrackFormat(vi);
+                          MediaFormat af = ai >= 0 ? ex.getTrackFormat(ai) : null;
+                          int rot = vf.containsKey(MediaFormat.KEY_ROTATION) ? vf.getInteger(MediaFormat.KEY_ROTATION) : 0;
+
+                          if (first) {
+                              vFmt0 = vf; aFmt0 = af; rot0 = rot; first = false;
+                          } else {
+                              if (!same(vf, vFmt0, MediaFormat.KEY_MIME) || !sameInt(vf, vFmt0, MediaFormat.KEY_WIDTH)
+                                      || !sameInt(vf, vFmt0, MediaFormat.KEY_HEIGHT) || rot != rot0) {
+                                  skipped.append("\n- ").append(nm).append(" (format vidéo différent)");
+                                  continue;
+                              }
+                              if (aFmt0 == null) ai = -1;
+                              else if (af != null && (!same(af, aFmt0, MediaFormat.KEY_MIME)
+                                      || !sameInt(af, aFmt0, MediaFormat.KEY_SAMPLE_RATE)
+                                      || !sameInt(af, aFmt0, MediaFormat.KEY_CHANNEL_COUNT))) {
+                                  ai = -1;
+                              }
+                          }
+
+                          ex.selectTrack(vi);
+                          if (ai >= 0) ex.selectTrack(ai);
+                          long maxTs = 0;
+
+                          while (true) {
+                              int ti = ex.getSampleTrackIndex();
+                              if (ti < 0) break;
+                              long ts = ex.getSampleTime();
+                              int fl = ex.getSampleFlags();
+                              buf.clear();
+                              int size = ex.readSampleData(buf, 0);
+                              if (size < 0) break;
+                              long g = timeOffset + ts;
+                              boolean key = (fl & MediaExtractor.SAMPLE_FLAG_SYNC) != 0;
+
+                              if (ti == vi) {
+                                  if (mux == null || (key && g - chunkStart >= CHUNK_US)) {
+                                      closeChunk();
+                                      openChunk();
+                                      chunkStart = g;
+                                      say("Fichier " + (n + 1) + "/" + uris.size() + "\n" + nm + "\nSegment " + part);
+                                  }
+                                  info.set(0, size, Math.max(0, g - chunkStart), key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                                  mux.writeSampleData(outV, buf, info);
+                                  if (ts > maxTs) maxTs = ts;
+                              } else if (mux != null && outA >= 0) {
+                                  info.set(0, size, Math.max(0, g - chunkStart), MediaCodec.BUFFER_FLAG_KEY_FRAME);
+                                  mux.writeSampleData(outA, buf, info);
+                              }
+                              ex.advance();
+                          }
+                          long dur = vf.containsKey(MediaFormat.KEY_DURATION) ? vf.getLong(MediaFormat.KEY_DURATION) : 0;
+                          timeOffset += Math.max(dur, maxTs + 33333);
+                      } finally {
+                          ex.release();
+                      }
+                  }
+                  closeChunk();
+                  say("TERMINÉ : " + part + " segment(s) de 60 s dans Movies/Fusion"
+                          + (skipped.length() > 0 ? "\n\nIgnorés :" + skipped : ""));
+              }
+
+              boolean same(MediaFormat a, MediaFormat b, String k) {
+                  return a.containsKey(k) && b.containsKey(k) && a.getString(k).equals(b.getString(k));
+              }
+
+              boolean sameInt(MediaFormat a, MediaFormat b, String k) {
+                  return a.containsKey(k) && b.containsKey(k) && a.getInteger(k) == b.getInteger(k);
+              }
+
+              void openChunk() throws Exception {
+                  part++;
+                  String name = String.format(Locale.US, "Fusion_%s_%03d.mp4", stamp, part);
+                  ContentValues cv = new ContentValues();
+                  cv.put(MediaStore.Video.Media.DISPLAY_NAME, name);
+                  cv.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                  cv.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Fusion");
+                  cv.put(MediaStore.Video.Media.IS_PENDING, 1);
+                  outUri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv);
+                  pfd = getContentResolver().openFileDescriptor(outUri, "rw");
+                  mux = new MediaMuxer(pfd.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                  mux.setOrientationHint(rot0);
+                  outV = mux.addTrack(vFmt0);
+                  outA = aFmt0 != null ? mux.addTrack(aFmt0) : -1;
+                  mux.start();
+              }
+
+              void closeChunk() {
+                  if (mux == null) return;
+                  try { mux.stop(); } catch (Exception e) { }
+                  try { mux.release(); } catch (Exception e) { }
+                  try { pfd.close(); } catch (Exception e) { }
+                  try {
+                      ContentValues cv = new ContentValues();
+                      cv.put(MediaStore.Video.Media.IS_PENDING, 0);
+                      getContentResolver().update(outUri, cv, null, null);
+                  } catch (Exception e) { }
+                  mux = null;
+              }
+          }
+          EOF_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug --no-daemon
+      - run: cp app/build/outputs/apk/debug/app-debug.apk Fusion.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Fusion v${{ github.run_number }}
+          files: Fusion.apk
